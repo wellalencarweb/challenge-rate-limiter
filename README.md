@@ -1,66 +1,164 @@
 # Go Expert Challenge - Rate Limiter
 
-Implementação de um rate limiter em Go para um serviço Web capaz de limitar o número de requisições recebidas de clientes dentro de um intervalo de tempo configurável, observando o endereço IP e/ou token de acesso `API_KEY`.
+Implementação de um **Rate Limiter em Go** para serviços Web, capaz de limitar o número de requisições recebidas dentro de uma janela de tempo configurável, com suporte a checagem por **endereço IP** e/ou por **token de acesso (`API_KEY`)**.
 
-## Arquitetura
+---
 
-![High Level Architecture](./docs/diagram/high-level-diagram.png)
+## 📐 Arquitetura
 
-A aplicação é composta por um servidor web que recebe requisições HTTP e um middleware de rate limiter que é responsável por controlar o número de requisições recebidas. O [middleware](internal/infra/web/middlewares/ratelimiter.go) intercepta todas as requisições e executa a lógica de rate limiting a partir da instância de [`RateLimiter`](internal/pkg/ratelimiter/limiter.go), o qual contém as regras de negócio do limitador e sabe invocar a _Strategy_ de armazenamento instanciada pelo [gerenciador de dependências](internal/pkg/dependencyinjector/injector.go) para realizar a checagem de limites.
+A aplicação é composta por:
+- Um **servidor web** baseado em [Chi Router](https://github.com/go-chi/chi);
+- Um **middleware de rate limiting** que intercepta todas as requisições;
+- O **RateLimiter** central que aplica as regras de negócio;
+- Uma **Strategy de armazenamento** (atualmente Redis).
 
-O rate limiter é configurável para realizar a checagem de limites por IP ou token `API_KEY`, e utiliza o Redis como _storage_ para armazenar a quantidade de requisições realizadas por cada IP e/ou token. Tal configuração é realizada através de variáveis de ambiente declaradas no arquivo `.env` e injetadas na aplicação através do [gerenciador de dependências](internal/pkg/dependencyinjector/injector.go), no boot da aplicação. As variáveis de ambiente são:
+```mermaid
+flowchart LR
+    subgraph Clients
+        A[Client 1]
+        B[Client 2]
+    end
 
-- `RATE_LIMITER_IP_MAX_REQUESTS`: Número máximo de requisições por IP
-- `RATE_LIMITER_TOKEN_MAX_REQUESTS`: Número máximo de requisições por token
-- `RATE_LIMITER_TIME_WINDOW_MILISECONDS`: Janela de tempo de vida em milissegundos
+    A -->|GET /| C[Go Application]
+    B -->|GET /| C
 
-Exemplo de configuração para limitar 10 requisições por IP e 100 requisições por token em uma janela de tempo de 5 minutos:
+    C --> D[Limiter Middleware]
+    D -->|Permitida| H["'/' Route Handler"]
+
+    D --> E[Rate Limiter]
+    E --> F[Redis Limiter Strategy]
+    F --> G[(Redis)]
+```
+
+### Fluxo de funcionamento
+
+1. O middleware recebe a requisição.
+2. Ele invoca o `RateLimiter` para checar se pode ou não prosseguir.
+3. O `RateLimiter` delega a persistência para a strategy injetada (Redis).
+4. Caso o limite seja atingido, retorna `429 Too Many Requests`.
+
+### Diagrama de fluxo
+
+```mermaid
+flowchart TD
+    A[Cliente] -->|Requisição HTTP| B[Middleware RateLimiter]
+    B -->|Checa limite| C[RateLimiter]
+    C -->|Delegação| D[Strategy Redis]
+    D -->|OK| C
+    D -->|Limite excedido| E[429 Too Many Requests]
+    C -->|Permitido| F[Handler / Rota]
+    F -->|Resposta| A
+```
+
+---
+
+## 💾 Estratégia de armazenamento
+
+A aplicação segue o padrão **Strategy**.  
+Atualmente, existe a implementação `RedisStrategy`, mas a interface permite criar novas implementações (ex.: memória local, banco de dados SQL/NoSQL).  
+
+- `LimiterStrategyInterface` → expõe o método `Check`  
+- `RedisStrategy` → implementação usando Redis para contar requisições por IP ou token  
+
+Assim, novas estratégias podem ser injetadas sem alterar a lógica principal.
+
+---
+
+## 📊 Benchmarks
+
+Foram realizados testes de carga utilizando [Grafana k6](https://k6.io/).  
+Dois cenários foram avaliados:
+
+- **Smoke Test** → execução curta para verificar se o sistema está saudável.  
+- **Stress Test** → execução longa e intensiva para avaliar robustez sob carga.  
+
+Os resultados estão disponíveis em [BENCHMARKS.md](./BENCHMARKS.md) e nas pastas `./scripts/k6/smoke` e `./scripts/k6/stress`.
+
+---
+
+## 📂 Estrutura de Pastas
+
+```text
+challenge-rate-limiter/
+├── cmd/
+│   └── api/                   # Ponto de entrada da aplicação (main.go)
+│
+├── config/
+│   └── config.go              # Leitura e injeção de variáveis de ambiente
+│
+├── internal/
+│   ├── infra/
+│   │   ├── database/
+│   │   │   └── redis.go       # Conexão e abstração com Redis
+│   │   └── web/
+│   │       ├── handlers/      # Handlers HTTP (ex.: HelloHandler)
+│   │       ├── middlewares/   # Middlewares (ex.: RateLimiterMiddleware)
+│   │       ├── router.go      # Configuração de rotas
+│   │       └── webserver.go   # Inicialização do servidor web
+│   │
+│   └── pkg/
+│       ├── dependencyinjector/ # Container de dependências
+│       ├── logger/             # Logger (zerolog)
+│       ├── mocks/              # Mocks para testes
+│       ├── ratelimiter/        # Regras de negócio do RateLimiter
+│       │   └── strategies/     # Estratégias de armazenamento (Redis, etc.)
+│       └── responsehandler/    # Padronização de respostas HTTP
+│
+├── scripts/
+│   └── k6/                     # Scripts para testes de carga
+│
+├── docs/
+│   └── diagram/                # Diagramas de arquitetura
+│
+├── .env.example                # Exemplo de variáveis de ambiente
+├── BENCHMARKS.md               # Resultados de benchmarks
+├── Dockerfile                  # Dockerfile da aplicação
+├── docker-compose.yml          # Orquestração Docker (app + Redis)
+├── Makefile                    # Atalhos para build/test
+├── go.mod                      # Dependências Go
+├── go.sum
+└── README.md
+```
+
+---
+
+## ⚙️ Configuração
+
+Toda a configuração é feita via variáveis de ambiente (`.env`):
 
 ```sh
+LOG_LEVEL=debug
+WEB_SERVER_PORT=8080
+
+REDIS_HOST=localhost
+REDIS_PORT=6379
+REDIS_PASSWORD=
+REDIS_DB=0
+
 RATE_LIMITER_IP_MAX_REQUESTS=10
 RATE_LIMITER_TOKEN_MAX_REQUESTS=100
 RATE_LIMITER_TIME_WINDOW_MILISECONDS=300000
 ```
 
-Neste caso, o rate limiter irá bloquear requisições que excedam o limite configurado, retornando um status `429 Too Many Requests` e um corpo em JSON `{"message":"rate limit exceeded"}`, além de informar os cabeçalhos `X-Ratelimit-Limit`, `X-Ratelimit-Remaining` e `X-Ratelimit-Reset` com informações sobre o limite, quantidade restante e tempo de reset, respectivamente. Novas requisições que excedam o limite configurado serão bloqueadas até que o tempo de reset (5 minutos, no caso) seja atingido.
+---
 
-### Estratégia de armazenamento
+## ▶️ Executando o Projeto
 
-A estratégia de armazenamento é definida através de uma interface `LimiterStrategyInterface` que possui o método `Check` para obter e definir valores no _storage_. No momento, a aplicação possui apenas uma implementação para o Redis, mas é possível adicionar novas implementações para outros _storages_ como memória, banco de dados, etc, sem alterar a lógica de rate limiting, apenas injetando a nova implementação na instância de `RateLimiter` através do [gerenciador de dependências](internal/pkg/dependencyinjector/injector.go).
+> ⚠️ Pré-requisitos: [Docker](https://www.docker.com/) + [Docker Compose](https://docs.docker.com/compose/)
 
-![Strategy diagram](./docs/diagram/strategy-diagram.png)
-
-## Benchmarks
-
-Foi utilizado o [Grafana k6](https://k6.io/) para realizar testes de carga do tipo [_smoke_](https://grafana.com/docs/k6/latest/testing-guides/test-types/smoke-testing/) e [_stress_](https://grafana.com/docs/k6/latest/testing-guides/test-types/stress-testing/) no serviço para avaliar o comportamento da solução desenvolvida. Os resultados se encontram [aqui](./BENCHMARKS.md).
-
-## Executando o projeto
-
-**Obs:** é necessário ter o [Docker](https://www.docker.com/) e [Docker Compose](https://docs.docker.com/compose/) instalados.
-
-1. Crie um arquivo `.env` na raiz do projeto copiando o conteúdo de `.env.example` e ajuste-o conforme necessário. Por padrão, os seguintes valores são utilizados:
-
+1. Copie `.env.example` para `.env` e ajuste conforme necessário.
+2. Suba os serviços:
 ```sh
-LOG_LEVEL="debug" # Nível de log da aplicação
-WEB_SERVER_PORT=8080 # Porta do servidor Web
-
-# Configurações do Redis
-REDIS_HOST="localhost"
-REDIS_PORT=6379
-REDIS_PASSWORD=""
-REDIS_DB=0
-
-RATE_LIMITER_IP_MAX_REQUESTS=10 # Número máximo de requisições por IP
-RATE_LIMITER_TOKEN_MAX_REQUESTS=100 # Número máximo de requisições por token
-RATE_LIMITER_TIME_WINDOW_MILISECONDS=1000 # Janela de tempo em milissegundos
+docker compose up redis api
 ```
 
-2. Execute o comando `docker compose up redis api` para iniciar a aplicação e o Redis.
+A API estará disponível em: **http://localhost:8080**
 
-### Exemplos de requisições
+---
 
-- **Requisição com checagem via IP com sucesso:**
+## 🌐 Exemplos de Requisição
 
+### ✅ Requisição via IP (permitida)
 ```sh
 $ curl -vvv http://localhost:8080
 
@@ -84,11 +182,35 @@ $ curl -vvv http://localhost:8080
 < Content-Length: 27
 < 
 {"message":"Hello World!"}
-* Connection #0 to host localhost left intact
 ```
 
-- **Requisição com checagem via token com sucesso:**
+### ❌ Requisição via IP (bloqueada)
+```sh
+$ curl -vvv http://localhost:8080
 
+* Host localhost:8080 was resolved.
+* IPv6: ::1
+* IPv4: 127.0.0.1
+*   Trying [::1]:8080...
+* Connected to localhost (::1) port 8080
+> GET / HTTP/1.1
+> Host: localhost:8080
+> User-Agent: curl/8.5.0
+> Accept: */*
+> 
+< HTTP/1.1 429 Too Many Requests
+< Accept: application/json
+< Content-Type: application/json
+< X-Ratelimit-Limit: 10
+< X-Ratelimit-Remaining: 0
+< X-Ratelimit-Reset: 1755393087
+< Date: Sun, 17 Aug 2025 01:06:35 GMT
+< Content-Length: 34
+< 
+{"message":"rate limit exceeded"}
+```
+
+### ✅ Requisição via Token (permitida)
 ```sh
 $ curl -H 'API_KEY: some-api-key-123' -vvv http://localhost:8080
 
@@ -113,39 +235,9 @@ $ curl -H 'API_KEY: some-api-key-123' -vvv http://localhost:8080
 < Content-Length: 27
 < 
 {"message":"Hello World!"}
-* Connection #0 to host localhost left intact
 ```
 
-- **Requisição com checagem via IP bloqueada:**
-
-```sh
-$ curl -vvv http://localhost:8080
-
-* Host localhost:8080 was resolved.
-* IPv6: ::1
-* IPv4: 127.0.0.1
-*   Trying [::1]:8080...
-* Connected to localhost (::1) port 8080
-> GET / HTTP/1.1
-> Host: localhost:8080
-> User-Agent: curl/8.5.0
-> Accept: */*
-> 
-< HTTP/1.1 429 Too Many Requests
-< Accept: application/json
-< Content-Type: application/json
-< X-Ratelimit-Limit: 10
-< X-Ratelimit-Remaining: 0
-< X-Ratelimit-Reset: 1755393087
-< Date: Sun, 17 Aug 2025 01:06:35 GMT
-< Content-Length: 34
-< 
-{"message":"rate limit exceeded"}
-* Connection #0 to host localhost left intact
-```
-
-- **Requisição com checagem via token bloqueada:**
-
+### ❌ Requisição via Token (bloqueada)
 ```sh
 $ curl -H 'API_KEY: some-api-key-123' -vvv http://localhost:8080
 
@@ -170,23 +262,35 @@ $ curl -H 'API_KEY: some-api-key-123' -vvv http://localhost:8080
 < Content-Length: 34
 < 
 {"message":"rate limit exceeded"}
-* Connection #0 to host localhost left intact
 ```
 
-## Testes
+---
 
-### Testes de unidade
+## 🧪 Testes Automatizados
 
-Para executar os testes de unidade e validar a cobertura, execute o comando `make test`.
+### Unitários
+```sh
+make test
+```
 
-### Testes de estresse
+### Stress/Smoke (k6)
+1. Suba a app e o Redis:
+   ```sh
+   docker compose up redis api
+   ```
+2. Execute:
+   ```sh
+   make test_k6_smoke   # Teste curto
+   make test_k6_stress  # Teste longo
+   ```
 
-Para executar os testes de estresse com k6, siga os passos:
+Logs e relatórios em `./scripts/k6/smoke` e `./scripts/k6/stress`.
 
-1. Inicie a aplicação e o Redis com o comando `docker compose up redis api`;
-2. Execute o comando `make test_k6_smoke` para iniciar o teste de estresse do tipo _smoke_ (duração de 1 minuto);
-3. Execute o comando `make test_k6_stress` para iniciar o teste de estresse do tipo _stress_ (duração de 40 minutos).
+---
 
-**Obs:** talvez seja necessário fechar alguns programas em seu computador para que o teste de estresse não seja afetado, pois ele consome muitos recursos.
+## 📌 Próximos Passos
 
-É possível visualizar os resultados dos testes obtidos por mim nas pastas `./scripts/k6/smoke` e `./scripts/k6/stress`, tanto em formato de texto quanto em HTML.
+- Novas strategies (memória local, banco relacional, etc.)
+- Diferentes algoritmos de rate limiting (Token Bucket, Sliding Window)
+- Métricas Prometheus para monitoramento
+- Suporte a múltiplos formatos de configuração (YAML/JSON além de `.env`)
