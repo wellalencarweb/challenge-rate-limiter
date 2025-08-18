@@ -62,6 +62,56 @@ Atualmente, existe a implementação `RedisStrategy`, mas a interface permite cr
 
 Assim, novas estratégias podem ser injetadas sem alterar a lógica principal.
 
+```mermaid
+classDiagram
+    class RateLimiter {
+        - Logger: zerolog.Logger
+        - Strategy: LimiterStrategyInterface
+        - MaxRequestsPerIP: int
+        - MaxRequestsPerToken: int
+        - TimeWindowMillis: int
+        + Check(ctx Context, r *http.Request) (*RateLimiterResult, error)
+    }
+
+    class LimiterStrategyInterface {
+        <<interface>>
+        + Check(ctx Context, r RateLimiterRequest) (*RateLimiterResult, error)
+    }
+
+    class RedisLimiterStrategy {
+        - Client: redis.Client
+        - Logger: zerolog.Logger
+        - Now: func() time.Time
+        + Check(ctx Context, r RateLimiterRequest) (*RateLimiterResult, error)
+    }
+
+    class RateLimiterRequest {
+        + Key: string
+        + Limit: int64
+        + Duration: time.Time
+    }
+
+    class RateLimiterResult {
+        + Result: Result
+        + Limit: int64
+        + Total: int64
+        + Remaining: int64
+        + ExpiresAt: time.Time
+    }
+
+    class Result {
+        <<enum>>
+        + Allow = 1
+        + Deny = -1
+    }
+
+    %% Relações
+    RateLimiter --> LimiterStrategyInterface : usa
+    RedisLimiterStrategy ..|> LimiterStrategyInterface : implementa
+    LimiterStrategyInterface --> RateLimiterRequest
+    LimiterStrategyInterface --> RateLimiterResult
+    RedisLimiterStrategy --> Redis : "read/write"
+```
 ---
 
 ## 📊 Benchmarks
